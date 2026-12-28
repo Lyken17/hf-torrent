@@ -111,7 +111,7 @@ def receipt(cache, client, gid):
     return safe_path(cache, "jobs/" + sha256(identity))
 
 
-def manage(cache, client, gid, action, limit=None):
+def owned_status(cache, client, gid):
     record = receipt(cache, client, gid)
     if not record.is_file():
         raise ValueError(f"No HF-Torrent job {gid} on this RPC endpoint")
@@ -121,6 +121,26 @@ def manage(cache, client, gid, action, limit=None):
     )
     if status.get("dir") != job["dir"] or status.get("infoHash") != job["infoHash"]:
         raise ValueError("Job identity changed. Refusing to manage this GID")
+    return job, status
+
+
+def stop_failed_transfer(cache, client, gid):
+    """Cancel only the job whose downloaded files failed validation."""
+    _, status = owned_status(cache, client, gid)
+    if status["status"] in {"complete", "removed", "error"}:
+        return
+    client.force_remove(gid)
+    # aria2 may acknowledge removal before it actually stops the job.
+    for _ in range(20):
+        _, status = owned_status(cache, client, gid)
+        if status["status"] in {"complete", "removed", "error"}:
+            return
+        time.sleep(0.1)
+    raise RuntimeError("aria2 did not confirm removal")
+
+
+def manage(cache, client, gid, action, limit=None):
+    job, status = owned_status(cache, client, gid)
     if action == "status":
         print(
             f"{job['repo']} {gid} {status['status']} seeding={status.get('seeder', 'false')} "
@@ -232,4 +252,4 @@ def transfer(
         print(f"aria2 GID: {gid}")
         if seed and result["status"] == "complete":
             print("Seeding ended. Check the daemon seed-time setting.")
-        return
+        return gid

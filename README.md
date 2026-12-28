@@ -14,7 +14,7 @@ export HF_TORRENT_PUBLIC_KEY="$HOME/.config/hf-torrent/publisher.pem"
 hf-torrent --get-torrent hf-internal-testing/tiny-random-bert
 ```
 
-This writes the verified torrent in the current directory without overwriting a different file. Select files in your BT client. An external client checks torrent pieces, while the HF-Torrent download command also verifies each selected file's signed SHA-256 before creating model links.
+This writes the verified torrent in the current directory without overwriting a different file. Select files in your BT client. An external client checks torrent pieces, while the HF-Torrent download command also verifies each selected file's signed SHA-256 before creating model links. aria2 can upload pieces during the download and verification. If verification fails, the CLI checks job ownership and stops the matching task. If it cannot confirm removal, it reports the GID and recovery commands.
 
 ### Download and seed with aria2c
 
@@ -102,7 +102,7 @@ For a local test, use `HF_TORRENT_STORE=http://127.0.0.1:8000` and the public ke
 
 Use `-r datasets/ORG/NAME` for datasets or `-r list.yaml` for a YAML `repos` list. Omitting `-r` processes the configured popular lists. Batch creation can use substantial bandwidth. It never deletes or populates the Hugging Face model cache.
 
-The creator resolves the revision once. The torrent root is that commit, so WebSeeds request `resolve/<commit>/<file>`. The first run streams each blob once, checks its Hub Git or LFS identity and computes file SHA-256 and 4 MiB torrent pieces together. Later runs reuse signed hashes for identical file slices. A changed shared piece may require HTTP ranges from adjacent files. Shifting piece boundaries can require re-reading later data. Memory scales with metadata and a small number of pieces. No full snapshot is stored locally.
+The creator resolves the revision once. The torrent root is that commit, so WebSeeds request `resolve/<commit>/<file>`. The first run streams each blob once, checks its Hub Git or LFS identity and computes file SHA-256 and 4 MiB torrent pieces together. Later runs reuse signed hashes for identical file slices. For files that span multiple pieces, the creator signs SHA-256 digests of partial first and last slices. When rebuilding a shared piece it checks the exact byte range against the previous signed digest. If an older manifest or changed alignment lacks that digest, the creator reads and verifies the entire affected file. A mismatch aborts publication before either reference is updated. Shifting piece boundaries can require re-reading later data. Memory scales with metadata and a small number of pieces. No full snapshot is stored locally.
 
 ## Tests
 

@@ -45,12 +45,15 @@ def publisher(tmp_path, monkeypatch):
     store = tmp_path / "store"
     calls = []
 
-    def publish(commit, contents):
+    def publish(commit, contents, *, served=None):
         def fetch(url, start, length, size):
             assert f"/resolve/{commit}/" in url
             name = url.split(commit + "/")[1]
             calls.append((name, start, length))
-            yield contents[name][start : start + length]
+            data = (served or contents)[name][start : start + length]
+            yield data[:1]
+            if len(data) > 1:
+                yield data[1:]
 
         siblings = [
             SimpleNamespace(
@@ -265,3 +268,63 @@ def test_restore_broken_managed_link(tmp_path):
             (source / "nested/file").unlink()
             assert download.missing_files(root, storage, selected, cache) == selected
     assert (root / "nested/file").resolve() == storage / "new/nested/file"
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("edge", [0, -1])
+def test_bad_edge_preserves_published_snapshot(publisher, legacy, edge):
+    publish, calls, key = publisher
+    # b spans three pieces. The first and last also contain a and c.
+    files = {"a": b"abc", "b": b"12345678", "c": b"z"}
+    publish("a" * 40, files)
+    old, _ = snapshot()
+    root = Path("store/org/repo")
+    if legacy:
+        for f in old["files"]:
+            f.pop("edge_sha256", None)
+        (root / manifest.ref_path("main")).write_bytes(signed_bytes(old, key))
+    else:
+        assert old["files"][1]["edge_sha256"] == {
+            "0:1": sha256(b"1"),
+            "5:3": sha256(b"678"),
+        }
+    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    files["a" if edge == 0 else "c"] = b"xyz" if edge == 0 else b"w"
+    wrong = bytearray(files["b"])
+    wrong[edge] = ord("X")
+    calls.clear()
+    with pytest.raises(ValueError, match="digest mismatch"):
+        publish("b" * 40, files, served={**files, "b": bytes(wrong)})
+    assert before == {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    assert snapshot()[0]["commit"] == "a" * 40
+    expected = (0, 8) if legacy else ((0, 1) if edge == 0 else (5, 3))
+    assert ("b", *expected) in calls
+
+    publish("b" * 40, files)
+    current, data = snapshot()
+    assert current["commit"] == "b" * 40
+    full = b"".join(files.values())
+    assert bencodepy.decode(data)[b"info"][b"pieces"] == b"".join(
+        hashlib.sha1(full[i : i + 4]).digest() for i in range(0, len(full), 4)
+    )
+
+
+def test_stop_failure_retains_digest_error_and_gid(publisher, monkeypatch):
+    publish, _, _ = publisher
+    publish("a" * 40, {"model": b"good"})
+    client = Mock()
+    monkeypatch.setattr(download, "rpc_client", lambda *args: client)
+
+    def transfer(client, torrent, selected, folder, **kwargs):
+        target = folder / ("a" * 40)
+        target.mkdir()
+        (target / "model").write_bytes(b"oops")
+        return "1234567890abcdef"
+
+    monkeypatch.setattr(download, "transfer", transfer)
+    with pytest.raises(
+        RuntimeError, match="Model digest mismatch.*--seed-stop 1234567890abcdef"
+    ):
+        download.main("org/repo", "models", "storage", "https://example.org", "pub")
+    assert not Path("models").exists()
+    client.force_remove.assert_not_called()

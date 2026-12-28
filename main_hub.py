@@ -66,11 +66,67 @@ def stream(url, start, length, size):
             raise ValueError("Truncated response")
 
 
+def full_file_slices(f, url, intervals, known):
+    """Read once, splitting arbitrary HTTP chunks at torrent boundaries."""
+    digest = hashlib.sha256()
+    git = hashlib.sha1(f"blob {f['size']}\0".encode()) if len(f["blob"]) == 40 else None
+    edges = {}
+    chunks = iter(stream(url, 0, f["size"], f["size"]))
+    pending = bytearray()
+    for _, index, offset, length in intervals:
+        while len(pending) < length:
+            chunk = next(chunks, None)
+            if not chunk:
+                raise ValueError(f"Truncated response for {f['path']}")
+            pending.extend(chunk)
+            digest.update(chunk)
+            if git is not None:
+                git.update(chunk)
+        part = pending[:length]
+        del pending[:length]
+        # Only a file's first and last partial pieces can have neighbors.
+        if length < min(PIECE_SIZE, f["size"]):
+            edges[f"{offset}:{length}"] = sha256(part)
+        yield index, part
+
+    if pending or next(chunks, None) is not None:
+        raise ValueError(f"Oversized response for {f['path']}")
+    hub_digest = git if git is not None else digest
+    if hub_digest.hexdigest() != f["blob"]:
+        raise ValueError(f"Hub digest mismatch for {f['path']}")
+    if known and digest.hexdigest() != known["sha256"]:
+        raise ValueError(f"Previous file digest mismatch for {f['path']}")
+    f["sha256"] = digest.hexdigest()
+    if edges:
+        f["edge_sha256"] = edges
+
+
+def file_slices(f, url_for, intervals, pieces, known):
+    required = [span for span in intervals if pieces[span[1]] is None]
+    edges = known.get("edge_sha256", {}) if known else {}
+    # An older manifest or a new alignment may lack a trusted range digest.
+    # Verify the entire blob in that case, including bytes of reused pieces.
+    if not known or any(
+        f"{start}:{size}" not in edges for _, _, start, size in required
+    ):
+        yield from full_file_slices(f, url_for(f), intervals, known)
+        return
+
+    f["sha256"] = known["sha256"]
+    if edges:
+        f["edge_sha256"] = edges
+    for _, index, offset, length in required:
+        data = b"".join(stream(url_for(f), offset, length, f["size"]))
+        if len(data) != length or sha256(data) != edges[f"{offset}:{length}"]:
+            raise ValueError(f"Range digest mismatch for {f['path']} at {offset}")
+        yield index, data
+
+
 def build_pieces(files, url_for, previous=None):
-    cached, digests = {}, {}
+    cached, old_files = {}, {}
     if previous:
         old, hashes = previous
-        digests = {f["blob"]: f["sha256"] for f in old}
+        old_files = {(f["blob"], f["size"]): f for f in old}
         cached = {
             key: hashes[i * 20 : i * 20 + 20] for i, key in enumerate(boundaries(old))
         }
@@ -78,40 +134,24 @@ def build_pieces(files, url_for, previous=None):
     if not pieces:
         raise ValueError("No data to publish")
 
-    # Stream changed blobs once. For unchanged blobs fetch only ranges that
-    # contribute to newly aligned or changed pieces (often just one edge).
-    pending = bytearray()
     for f in files:
         if not f["size"]:
             f["sha256"] = sha256(b"")
+    piece = hashlib.sha1()
+    piece_size = 0
     for f, intervals in groupby(spans(files), key=lambda span: span[0]):
-        known = digests.get(f["blob"])
-        digest = hashlib.sha256()
-        git = hashlib.sha1(f"blob {f['size']}\0".encode())
-        for reuse, group in groupby(intervals, key=lambda s: pieces[s[1]] is not None):
-            parts = list(group)
-            if reuse:
+        known = old_files.get((f["blob"], f["size"]))
+        for index, data in file_slices(f, url_for, list(intervals), pieces, known):
+            if pieces[index] is not None:
                 continue
-            _, index, start, _ = parts[0]
-            count = sum(s[3] for s in parts)
-            for chunk in stream(url_for(f), start, count, f["size"]):
-                if not known:
-                    digest.update(chunk)
-                    if len(f["blob"]) == 40:
-                        git.update(chunk)
-                pending.extend(chunk)
-                while len(pending) >= PIECE_SIZE:
-                    pieces[index] = hashlib.sha1(pending[:PIECE_SIZE]).digest()
-                    del pending[:PIECE_SIZE]
-                    index += 1
-        if (
-            not known
-            and f["blob"] != (git if len(f["blob"]) == 40 else digest).hexdigest()
-        ):
-            raise ValueError(f"Hub digest mismatch for {f['path']}")
-        f["sha256"] = known or digest.hexdigest()
-    if pending:
-        pieces[-1] = hashlib.sha1(pending).digest()
+            piece.update(data)
+            piece_size += len(data)
+            if piece_size == PIECE_SIZE:
+                pieces[index] = piece.digest()
+                piece = hashlib.sha1()
+                piece_size = 0
+    if piece_size:
+        pieces[-1] = piece.digest()
     return b"".join(pieces)
 
 
