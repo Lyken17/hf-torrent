@@ -1,5 +1,7 @@
 import os, os.path as osp
 import subprocess
+import tempfile
+from pathlib import Path
 
 import requests
 
@@ -7,17 +9,36 @@ REPO_BASE_DIR = "hf-repository"
 TORRENT_BASE_DIR = "hf-torrent-store"
 
 
-def download_fn(url, fpath):
-    if osp.exists(fpath):
-        return fpath
+def atomic_write(path, data, *, replace=True):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        try:
+            tmp.write(data)
+            tmp.close()
+            if replace:
+                os.replace(tmp.name, path)
+            else:
+                os.link(tmp.name, path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
 
-    # Only metadata and torrent files are fetched here. aria2 handles model data.
-    response = requests.get(url, timeout=60)
+
+def download_fn(url, fpath, validate, *, refresh=False):
+    path = Path(fpath)
+    if not refresh and path.is_file():
+        data = path.read_bytes()
+        try:
+            validate(data)
+            return data
+        except ValueError:
+            pass  # Repair a corrupt cached torrent.
+    response = requests.get(url, timeout=60, headers={"Cache-Control": "no-cache"})
     response.raise_for_status()
-    os.makedirs(osp.dirname(fpath) or ".", exist_ok=True)
-    with open(fpath, "wb") as fp:
-        fp.write(response.content)
-    return fpath
+    data = response.content
+    validate(data)
+    atomic_write(path, data)
+    return data
 
 
 def FORMAT_NAME(s):

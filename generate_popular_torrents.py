@@ -1,39 +1,42 @@
 import argparse
-import json, yaml
+import os
+import sys
+from pathlib import Path
+
+import yaml
+
 from main_hub import main
 
+
+def read_list(path, key="repos"):
+    return yaml.safe_load(Path(path).read_text())[key]
+
+
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(
-        prog="HF-Torrent creator",
-    )
-    parser.add_argument("-r", "--repo", default=None, type=str, help="Repo name")
+    parser = argparse.ArgumentParser(prog="HF-Torrent creator")
+    parser.add_argument("-r", "--repo", help="Repository name or YAML list")
+    parser.add_argument("--revision", default="main")
+    parser.add_argument("--signing-key", default=os.getenv("HF_TORRENT_SIGNING_KEY"))
+    parser.add_argument("--store", default="hf-torrent-store")
     args = parser.parse_args()
-
-    if args.repo is not None:
-        if args.repo.endswith(".yaml"):
-            with open(args.repo, "r") as f:
-                yaml_info = yaml.load(f, Loader=yaml.FullLoader)
-                repos = yaml_info["repos"]
-            for repo in repos:
-                main(repo=repo)
-        else:
-            main(repo=args.repo)
+    if not args.signing_key:
+        parser.error("Set HF_TORRENT_SIGNING_KEY or pass --signing-key")
+    if args.repo:
+        repos = read_list(args.repo) if args.repo.endswith(".yaml") else [args.repo]
     else:
-        with open("configs/popular-models.yaml", "r") as f:
-            yaml_info = yaml.load(f, Loader=yaml.FullLoader)
-            repos = yaml_info["repos"]
-        with open("configs/popular-repos-crawled.yaml", "r") as f:
-            yaml_info = yaml.load(f, Loader=yaml.FullLoader)
-            for repo in yaml_info["repos"]:
-                repos.append(repo)
-
-        with open("configs/skipped-repos.yaml", "r") as f:
-            yaml_info = yaml.load(f, Loader=yaml.FullLoader)
-
-        repos = sorted(list(set(repos)))
-        
-        for repo in repos:
-            if repo in yaml_info["repo"]:
-                continue
-            print(repo)
-            main(repo=repo, delete_existing=True)
+        repos = sorted(
+            set(read_list("configs/popular-models.yaml"))
+            .union(read_list("configs/popular-repos-crawled.yaml"))
+            .difference(read_list("configs/skipped-repos.yaml", "repo"))
+        )
+    failures = []
+    for repo in repos:
+        try:
+            main(repo, args.signing_key, args.revision, args.store)
+        except Exception as error:
+            if len(repos) == 1:
+                raise
+            failures.append(repo)
+            print(f"{repo}: {error}", file=sys.stderr)
+    if failures:
+        sys.exit(f"Failed to publish {len(failures)} repositories")
