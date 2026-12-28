@@ -16,10 +16,11 @@ setup(
     long_description_content_type="text/markdown",
     license="MIT",
     # Package info
+    python_requires=">=3.9",
     packages=find_packages(exclude=("*test*",)),
-    install_requires=["aria2p[tui]", "requests"],
+    install_requires=["aria2p[tui]", "requests", "bencodepy", "cryptography>=41"],
     extras_require={
-        "creator": ["bencodepy", "huggingface_hub>=0.25", "pytz", "PyYAML"],
+        "creator": ["huggingface_hub>=0.25", "PyYAML"],
     },
     # Classifiers
     classifiers=[

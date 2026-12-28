@@ -1,138 +1,182 @@
-import os, sys, os.path as osp
-import time
-import subprocess
+import base64
+import hashlib
 import json
-import argparse
+import os
+import tempfile
+import time
+from fnmatch import fnmatchcase
+from pathlib import Path
 
 import aria2p
-from hf_torrent.utils import enumerate_hf_repo, download_fn, FORMAT_NAME, convert_repo_name
+from cryptography.hazmat.primitives import serialization
 
-def load_remote_or_local_file(fpath, cache_dir="~/.cache/hf-torrent-downloads"):
-    target_path = osp.join(
-        osp.expanduser(cache_dir),
-        fpath.replace("https://", "").replace("http://", ""),
+from hf_torrent.manifest import (
+    check_repo,
+    ref_path,
+    safe_path,
+    sha256,
+    verify_manifest,
+    verify_torrent,
+)
+from hf_torrent.utils import atomic_write, convert_repo_name, download_fn
+
+
+def snapshot(store, repo, revision, public_key, cache):
+    check_repo(repo)
+    key = serialization.load_pem_public_key(Path(public_key).expanduser().read_bytes())
+    base = f"{store.rstrip('/')}/{repo}"
+    ref = ref_path(revision)
+
+    def validate(data):
+        return verify_manifest(data, key, repo, revision)
+
+    envelope = download_fn(
+        f"{base}/{ref}", safe_path(cache, f"{repo}/{ref}"), validate, refresh=True
     )
-    if fpath.startswith("http://") or fpath.startswith("https://"):
-        return download_fn(fpath, target_path)
+    manifest = validate(envelope)
+    name = manifest["torrent_sha256"] + ".torrent"
+    torrent = download_fn(
+        f"{base}/{name}",
+        safe_path(cache, f"{repo}/{name}"),
+        lambda data: verify_torrent(data, manifest),
+    )
+    return manifest, torrent
 
-    return fpath
+
+def select_files(files, include, exclude):
+    selected = {
+        i: f
+        for i, f in enumerate(files, 1)
+        if any(fnmatchcase(f["path"], pattern) for pattern in include or ["*"])
+        and not any(fnmatchcase(f["path"], pattern) for pattern in exclude)
+    }
+    if not selected:
+        raise ValueError("No matching files")
+    return selected
+
+
+def transfer(client, torrent, selected, folder):
+    options = {
+        "dir": str(folder),
+        "select-file": ",".join(map(str, selected)),
+        "check-integrity": "true",
+        "allow-overwrite": "false",
+        "auto-file-renaming": "false",
+        "follow-torrent": "false",
+        "rpc-save-upload-metadata": "false",
+    }
+    gid = client.add_torrent(base64.b64encode(torrent).decode(), [], options)
+    while True:
+        status = client.tell_status(gid, ["status", "errorMessage", "seeder"])
+        if status["status"] == "complete" or status.get("seeder") == "true":
+            return
+        if status["status"] in ("error", "removed"):
+            raise RuntimeError(status.get("errorMessage") or status["status"])
+        time.sleep(1)
+
+
+def verify_file(path, entry):
+    if not path.is_file() or path.stat().st_size != entry["size"]:
+        raise ValueError(f"Missing or incomplete file: {path}")
+    digest = hashlib.sha256()
+    with path.open("rb") as fp:
+        for chunk in iter(lambda: fp.read(1024 * 1024), b""):
+            digest.update(chunk)
+    if digest.hexdigest() != entry["sha256"]:
+        raise ValueError(f"Model digest mismatch: {path}")
+
+
+def destination(root, entry, cache):
+    if root.is_symlink():
+        raise ValueError(f"Unexpected symbolic link: {root}")
+    path = Path(entry["path"])
+    parent = safe_path(root, path.parent.as_posix()) if path.parent.parts else root
+    dest = parent / path.name
+    record = safe_path(cache, "links/" + sha256(os.fsencode(dest)))
+    if dest.is_symlink():
+        previous = json.loads(record.read_bytes()) if record.is_file() else None
+        if previous != [os.readlink(dest), dest.lstat().st_ino]:
+            raise FileExistsError(dest)
+    elif dest.exists():
+        raise FileExistsError(dest)
+    return dest, record
+
+
+def missing_files(root, storage, selected, cache):
+    missing = {}
+    for index, entry in selected.items():
+        dest, _ = destination(root, entry, cache)
+        if dest.is_symlink():
+            target = Path(os.readlink(dest))
+            if target.is_relative_to(storage):
+                try:
+                    src = safe_path(storage, target.relative_to(storage).as_posix())
+                    verify_file(src, entry)
+                    continue
+                except ValueError:
+                    pass  # Re-fetch a missing or damaged managed file.
+        missing[index] = entry
+    return missing
+
+
+def link_files(root, source, selected, cache):
+    # Verify the entire selection before exposing any model files.
+    for entry in selected.values():
+        verify_file(safe_path(source, entry["path"]), entry)
+        destination(root, entry, cache)
+
+    for entry in selected.values():
+        src = safe_path(source, entry["path"])
+        dest, record = destination(root, entry, cache)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.is_symlink():
+            dest.unlink()
+        dest.symlink_to(src)
+        atomic_write(record, json.dumps([str(src), dest.lstat().st_ino]).encode())
+
 
 def main(
     repo,
+    hf_models,
     download_folder,
-    symlink_folder,
+    store,
+    public_key,
+    revision="main",
     get_torrent=False,
-    # BASE_FOLDER="https://raw.githubusercontent.com/Lyken17/hf-torrent-store/master",
-    BASE_FOLDER="https://gitee.com/ligeng-zhu/hf-torrent-store/raw/master",
+    include=(),
+    exclude=(),
+    rpc_port=6800,
 ):
-    repo_name = repo
-    repo_folder = osp.join(BASE_FOLDER, repo_name)
-
-    HF_MODELS = osp.realpath(osp.expanduser(download_folder))
-    HF_FOLDER = osp.realpath(osp.expanduser(symlink_folder))
-
-    meta_fpath = osp.join(
-        BASE_FOLDER,
-        repo_name,
-        "_hf_torrent.json",
-    )
-    meta = json.load(open(load_remote_or_local_file(meta_fpath), "r"))
-
+    cache = Path("~/.cache/hf-torrent/state").expanduser().resolve()
+    manifest, torrent = snapshot(store, repo, revision, public_key, cache)
+    commit = manifest["commit"]
     if get_torrent:
-        print("Downloading torrent files only. You will need to download the via torrent client such as https://www.qbittorrent.org/.")
-        meta_fpath = osp.join(
-            BASE_FOLDER,
-            repo_name,
-            "_all.torrent",
-        )
-        torrent_path = osp.realpath(
-            convert_repo_name(repo_name) + f"-{meta['lastest-commit'][:7]}" + ".torrent"
-        )
-        return download_fn(meta_fpath, torrent_path)
+        dest = Path.cwd() / f"{convert_repo_name(repo)}-{commit[:7]}.torrent"
+        if not (
+            dest.is_file() and not dest.is_symlink() and dest.read_bytes() == torrent
+        ):
+            atomic_write(dest, torrent, replace=False)
+        print(dest)
+        return
 
-    # TODO: add security check 
-    # initialization, these are the default values
-    aria2 = aria2p.API(aria2p.Client(host="http://localhost", port=6800, secret=""))
-
-    print("Clean up error downloads")
-    [_.remove() for _ in aria2.get_downloads() if _.status == "error"]
-
-    downloading = {}
-
-    for gid in aria2.get_downloads():
-        uuid = gid.bittorrent.info["name"]
-        downloading[uuid] = gid
-
-    from queue import Queue
-
-    gids = Queue()
-    for fpath, uuid in meta["fpath2uuid"].items():
-        torrent_path = load_remote_or_local_file(
-            osp.join(BASE_FOLDER, repo_name, f"{uuid}.torrent")
-        )
-        if uuid in downloading:
-            # print(f"Skipping {osp.basename(torrent_path)} as already downloadded.")
-            gid = downloading[uuid]
-        else:
-            os.makedirs(osp.join(HF_FOLDER, repo_name), exist_ok=True)
-            print(f"Adding {torrent_path}")
-            gid = aria2.add_torrent(
-                torrent_path,
-                options={
-                    "follow-torrent": "true",
-                    "check-integrity": "true",
-                    "dir": osp.join(HF_FOLDER, repo_name),
-                },
-            )
-        gids.put(gid)
-        # TODO: add scripts to ensure download is complete
-
-    count = 0
-    while not gids.empty():
-        gid = aria2.get_download(gids.get().gid)
-
-        if float(gid.progress) >= 100:
-            print(f"Finish downloading {gid.bittorrent.info['name']}")
-        else:
-            assert (
-                gid.status != "error"
-            ), f"Error downloading {gid.bittorrent.info['name']}"
-            gids.put(gid)
-            count = (count + 1) % 10
-
-            print(
-                f"[{gid.progress_string()}] Waiting for {gid.bittorrent.info['name']} to finish downloading"
-            )
-            if count == 9:
-                time.sleep(5)
-                print("--" * 20, "Check again in 5 seconds", "--" * 20)
-
-    print("All downloading finished. Now link files to hf-models folder")
-    # Create sym-links
-    for fpath, uuid in meta["fpath2uuid"].items():
-        hf_weights_path = osp.join(HF_FOLDER, repo_name, f"{uuid}")
-        hf_models_fpath = osp.join(HF_MODELS, repo_name, fpath)
-        os.makedirs(osp.dirname(hf_models_fpath), exist_ok=True)
-        if osp.exists(hf_models_fpath) or osp.islink(hf_models_fpath):
-            # Override to ensure the symlink is correct
-            os.remove(hf_models_fpath)
-        os.symlink(osp.realpath(hf_weights_path), osp.realpath(hf_models_fpath))
-        # print(f"Linking {hf_weights_path} ==> {hf_models_fpath}")
-
-    print(
-        f"""Now, you can use {repo_name} as in {osp.join(HF_MODELS, repo_name)}. For example    
-
-        from transformers import AutoModelForCausalLM
-        model = AutoModelForCausalLM.from_pretrained("{osp.join(HF_MODELS, repo_name)}")
-        
-    Note this assumes you are running LLMs. Change to other AutoClass when necessary.
-    """)
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--repo", type=str, nargs="?", default="facebook/opt-125m")
-    parser.add_argument("--hf-models", type=str, default="hf-models")
-    parser.add_argument("--download", type=str, default="~/.cache/hf-torrent-downloads")
-    args = parser.parse_args()
-    main(args.repo, args.hf_models, args.download)
+    selected = select_files(manifest["files"], include, exclude)
+    models = safe_path(Path(hf_models).expanduser().resolve(), f"{repo}/{commit}")
+    storage = safe_path(Path(download_folder).expanduser().resolve(), repo)
+    selected = missing_files(models, storage, selected, cache)
+    if not selected:
+        print(f"Verified model files: {models}")
+        return
+    storage.mkdir(parents=True, exist_ok=True)
+    # aria2 may write adjacent unselected files for shared pieces. Keep the
+    # entire job, including its control files, separate from existing data.
+    folder = Path(tempfile.mkdtemp(prefix="transfer-", dir=storage))
+    client = aria2p.Client(
+        host="http://127.0.0.1",
+        port=rpc_port,
+        secret=os.getenv("HF_TORRENT_RPC_SECRET", ""),
+    )
+    transfer(client, torrent, selected, folder)
+    models = safe_path(Path(hf_models).expanduser().resolve(), f"{repo}/{commit}")
+    source = safe_path(storage, f"{folder.name}/{commit}")
+    link_files(models, source, selected, cache)
+    print(f"Verified model files: {models}")
