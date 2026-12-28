@@ -4,10 +4,9 @@ import os, sys, os.path as osp
 import json
 import shutil
 
-from huggingface_hub import snapshot_download, hf_hub_url, get_hf_file_metadata
-from huggingface_hub.hf_api import HfApi
+from huggingface_hub import HfApi, snapshot_download, hf_hub_url, get_hf_file_metadata
 from hf_torrent.utils import run_command, FORMAT_NAME, enumerate_hf_repo
-from huggingface_hub.utils._errors import RepositoryNotFoundError
+from huggingface_hub.errors import RepositoryNotFoundError
 
 REPO_BASE_DIR = "hf-repository"
 TORRENT_BASE_DIR = "hf-torrent-store"

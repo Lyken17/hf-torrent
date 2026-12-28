@@ -4,10 +4,10 @@
 
 ### 安装和依赖兼容性
 
-- [ ] 修复 [setup.py](setup.py) 中的动态版本号。当前的下划线时间戳格式会导致新版 setuptools 抛出 `InvalidVersion`。
-- [ ] 统一 [requirements.txt](requirements.txt) 和 [setup.py](setup.py) 中的 `aria2p[tui]` 依赖，分别补齐下载端和制种端的直接依赖。
-- [ ] 移除 [utils.py](hf_torrent/utils.py) 中未使用的 `_chmod_and_replace` 私有接口导入，检查制种端的私有接口兼容性。
-- [ ] 在干净环境中分别验证源码和 wheel 安装，确认 `hf-torrent --help` 和 `--get-torrent` 均可运行。
+- [x] 修复 [setup.py](setup.py) 中的动态版本号。当前的下划线时间戳格式会导致新版 setuptools 抛出 `InvalidVersion`。
+- [x] 统一 [requirements.txt](requirements.txt) 和 [setup.py](setup.py) 中的 `aria2p[tui]` 依赖，分别补齐下载端和制种端的直接依赖。
+- [x] 移除 [utils.py](hf_torrent/utils.py) 中未使用的 `_chmod_and_replace` 私有接口导入，检查制种端的私有接口兼容性。
+- [x] 在干净环境中分别验证源码和 wheel 安装，确认 `hf-torrent --help` 和 `--get-torrent` 均可运行。
 
 ### 远程元数据与本地文件安全
 

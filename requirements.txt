@@ -1,4 +1,2 @@
-bencodepy
-torch
-transformers
-aria2[tui]
+# Install the CLI and dependencies for the repository creation scripts.
+.[creator]

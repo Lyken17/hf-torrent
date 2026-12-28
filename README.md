@@ -43,9 +43,11 @@ hf-torrent --get-torrent <your target repo>
 
 ### Installation
 
-To install, run the following command:
+From the repository root, install the CLI and the dependencies for creating torrents:
 
-`pip install -r requirements.txt`
+`python -m pip install -r requirements.txt`
+
+For the CLI alone, run `python -m pip install .`. The `--get-torrent` option works without an aria2c daemon.
 
 
 ### Seeding

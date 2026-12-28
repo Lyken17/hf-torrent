@@ -1,10 +1,4 @@
-import time
-import datetime
-import os, os.path as osp
-import subprocess
-import json
 import argparse
-import fire
 
 
 def run():
