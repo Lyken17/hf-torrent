@@ -1,12 +1,18 @@
-import os, os.path as osp
+import os
+import os.path as osp
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 import requests
 
 REPO_BASE_DIR = "hf-repository"
 TORRENT_BASE_DIR = "hf-torrent-store"
+
+
+def state_dir():
+    return Path("~/.cache/hf-torrent/state").expanduser().resolve()
 
 
 def atomic_write(path, data, *, replace=True):
@@ -24,7 +30,7 @@ def atomic_write(path, data, *, replace=True):
             Path(tmp.name).unlink(missing_ok=True)
 
 
-def download_fn(url, fpath, validate, *, refresh=False):
+def download_fn(url, fpath, validate, *, refresh=False, timeout=30, retries=2):
     path = Path(fpath)
     if not refresh and path.is_file():
         data = path.read_bytes()
@@ -33,8 +39,28 @@ def download_fn(url, fpath, validate, *, refresh=False):
             return data
         except ValueError:
             pass  # Repair a corrupt cached torrent.
-    response = requests.get(url, timeout=60, headers={"Cache-Control": "no-cache"})
-    response.raise_for_status()
+    for attempt in range(retries + 1):
+        try:
+            response = requests.get(
+                url, timeout=timeout, headers={"Cache-Control": "no-cache"}
+            )
+            response.raise_for_status()
+            break
+        except requests.RequestException as exc:
+            if exc.response is not None and exc.response.status_code not in (
+                408,
+                429,
+                500,
+                502,
+                503,
+                504,
+            ):
+                raise
+            if attempt == retries:
+                raise RuntimeError(
+                    f"Metadata request failed after {attempt + 1} attempts: {url}: {exc}"
+                ) from exc
+            time.sleep(min(2**attempt, 8))
     data = response.content
     validate(data)
     atomic_write(path, data)

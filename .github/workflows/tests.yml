@@ -1,0 +1,37 @@
+name: Tests
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  distribution:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Install CLI from wheel outside checkout
+        run: |
+          python -m pip wheel --no-deps --wheel-dir dist .
+          python -m pip install dist/*.whl
+          (cd "$RUNNER_TEMP" && hf-torrent --help)
+          python -m pip check
+      - name: Install creator and test dependencies
+        run: |
+          python -m pip install -r requirements.txt pytest
+          python generate_popular_torrents.py --help
+          python -m pip check
+      - name: Install local BitTorrent daemon
+        run: sudo apt-get update && sudo apt-get install -y aria2
+      - name: Test signed publication, downloads and job control
+        run: python -m pytest -q

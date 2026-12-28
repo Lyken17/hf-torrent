@@ -173,7 +173,7 @@ def test_filter_same_torrent(publisher, monkeypatch):
     download.main(*args, get_torrent=True)
     exported = next(Path.cwd().glob("*.torrent")).read_bytes()
     client = Mock()
-    monkeypatch.setattr(download.aria2p, "Client", lambda **kwargs: client)
+    monkeypatch.setattr(download, "rpc_client", lambda *args: client)
     client.tell_status.return_value = {"status": "complete"}
 
     def add(torrent, uris, options):
@@ -248,3 +248,20 @@ def test_stream_checks_range_and_length(monkeypatch):
     response.headers["Content-Range"] = "bytes 1-2/4"
     with pytest.raises(ValueError, match="Truncated"):
         list(main_hub.stream("url", 1, 2, 4))
+
+
+def test_restore_broken_managed_link(tmp_path):
+    root = tmp_path / "models"
+    cache = tmp_path / "cache"
+    storage = tmp_path / "storage"
+    selected = {1: {"path": "nested/file", "size": 4, "sha256": sha256(b"good")}}
+    for job in ["old", "new"]:
+        source = storage / job
+        (source / "nested").mkdir(parents=True)
+        (source / "nested/file").write_bytes(b"good")
+        download.link_files(root, source, selected, cache)
+        assert download.missing_files(root, storage, selected, cache) == {}
+        if job == "old":
+            (source / "nested/file").unlink()
+            assert download.missing_files(root, storage, selected, cache) == selected
+    assert (root / "nested/file").resolve() == storage / "new/nested/file"

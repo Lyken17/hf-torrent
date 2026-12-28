@@ -1,15 +1,13 @@
-import base64
 import hashlib
 import json
 import os
 import tempfile
-import time
 from fnmatch import fnmatchcase
 from pathlib import Path
 
-import aria2p
 from cryptography.hazmat.primitives import serialization
 
+from hf_torrent.jobs import rpc_client, transfer, webseeds
 from hf_torrent.manifest import (
     check_repo,
     ref_path,
@@ -18,10 +16,10 @@ from hf_torrent.manifest import (
     verify_manifest,
     verify_torrent,
 )
-from hf_torrent.utils import atomic_write, convert_repo_name, download_fn
+from hf_torrent.utils import atomic_write, convert_repo_name, download_fn, state_dir
 
 
-def snapshot(store, repo, revision, public_key, cache):
+def snapshot(store, repo, revision, public_key, cache, **network):
     check_repo(repo)
     key = serialization.load_pem_public_key(Path(public_key).expanduser().read_bytes())
     base = f"{store.rstrip('/')}/{repo}"
@@ -31,7 +29,11 @@ def snapshot(store, repo, revision, public_key, cache):
         return verify_manifest(data, key, repo, revision)
 
     envelope = download_fn(
-        f"{base}/{ref}", safe_path(cache, f"{repo}/{ref}"), validate, refresh=True
+        f"{base}/{ref}",
+        safe_path(cache, f"{repo}/{ref}"),
+        validate,
+        refresh=True,
+        **network,
     )
     manifest = validate(envelope)
     name = manifest["torrent_sha256"] + ".torrent"
@@ -39,6 +41,7 @@ def snapshot(store, repo, revision, public_key, cache):
         f"{base}/{name}",
         safe_path(cache, f"{repo}/{name}"),
         lambda data: verify_torrent(data, manifest),
+        **network,
     )
     return manifest, torrent
 
@@ -53,26 +56,6 @@ def select_files(files, include, exclude):
     if not selected:
         raise ValueError("No matching files")
     return selected
-
-
-def transfer(client, torrent, selected, folder):
-    options = {
-        "dir": str(folder),
-        "select-file": ",".join(map(str, selected)),
-        "check-integrity": "true",
-        "allow-overwrite": "false",
-        "auto-file-renaming": "false",
-        "follow-torrent": "false",
-        "rpc-save-upload-metadata": "false",
-    }
-    gid = client.add_torrent(base64.b64encode(torrent).decode(), [], options)
-    while True:
-        status = client.tell_status(gid, ["status", "errorMessage", "seeder"])
-        if status["status"] == "complete" or status.get("seeder") == "true":
-            return
-        if status["status"] in ("error", "removed"):
-            raise RuntimeError(status.get("errorMessage") or status["status"])
-        time.sleep(1)
 
 
 def verify_file(path, entry):
@@ -146,9 +129,19 @@ def main(
     include=(),
     exclude=(),
     rpc_port=6800,
+    rpc_host="http://127.0.0.1",
+    webseed=(),
+    seed=False,
+    upload_limit=None,
+    timeout=30,
+    idle_timeout=600,
+    retries=2,
 ):
-    cache = Path("~/.cache/hf-torrent/state").expanduser().resolve()
-    manifest, torrent = snapshot(store, repo, revision, public_key, cache)
+    cache = state_dir()
+    manifest, torrent = snapshot(
+        store, repo, revision, public_key, cache, timeout=timeout, retries=retries
+    )
+    torrent = webseeds(torrent, repo, webseed)
     commit = manifest["commit"]
     if get_torrent:
         dest = Path.cwd() / f"{convert_repo_name(repo)}-{commit[:7]}.torrent"
@@ -162,20 +155,45 @@ def main(
     selected = select_files(manifest["files"], include, exclude)
     models = safe_path(Path(hf_models).expanduser().resolve(), f"{repo}/{commit}")
     storage = safe_path(Path(download_folder).expanduser().resolve(), repo)
-    selected = missing_files(models, storage, selected, cache)
-    if not selected:
+    missing = missing_files(models, storage, selected, cache)
+    if not missing and not seed:
         print(f"Verified model files: {models}")
         return
     storage.mkdir(parents=True, exist_ok=True)
-    # aria2 may write adjacent unselected files for shared pieces. Keep the
-    # entire job, including its control files, separate from existing data.
-    folder = Path(tempfile.mkdtemp(prefix="transfer-", dir=storage))
-    client = aria2p.Client(
-        host="http://127.0.0.1",
-        port=rpc_port,
-        secret=os.getenv("HF_TORRENT_RPC_SECRET", ""),
+    client = rpc_client(rpc_host, rpc_port, timeout)
+    if not missing:
+        # Recheck existing data in its original, isolated transfer directory.
+        folders = {
+            Path(os.readlink(models / f["path"])).relative_to(storage).parts[0]
+            for f in selected.values()
+        }
+        if len(folders) != 1:
+            raise ValueError(
+                "Files span multiple transfers. Start each selection separately"
+            )
+        folder = safe_path(storage, folders.pop())
+    else:
+        if seed and len(missing) != len(selected):
+            raise ValueError(
+                "Use --include to seed one existing selection or download missing files separately"
+            )
+        selected = missing
+        folder = Path(tempfile.mkdtemp(prefix="transfer-", dir=storage))
+    transfer(
+        client,
+        torrent,
+        selected,
+        folder,
+        cache=cache,
+        repo=repo,
+        seed=seed,
+        upload_limit=upload_limit,
+        timeout=timeout,
+        idle_timeout=idle_timeout,
+        retries=retries,
     )
-    transfer(client, torrent, selected, folder)
+    if not missing:
+        return
     models = safe_path(Path(hf_models).expanduser().resolve(), f"{repo}/{commit}")
     source = safe_path(storage, f"{folder.name}/{commit}")
     link_files(models, source, selected, cache)
