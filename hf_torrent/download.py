@@ -4,7 +4,6 @@ import subprocess
 import json
 import argparse
 
-import requests
 import aria2p
 from hf_torrent.utils import enumerate_hf_repo, download_fn, FORMAT_NAME, convert_repo_name
 
@@ -14,15 +13,8 @@ def load_remote_or_local_file(fpath, cache_dir="~/.cache/hf-torrent-downloads"):
         fpath.replace("https://", "").replace("http://", ""),
     )
     if fpath.startswith("http://") or fpath.startswith("https://"):
-        try:
-            return download_fn(
-                fpath,
-                target_path,
-            )
-        except requests.exceptions.ConnectionError:
-            os.remove(target_path)
-            raise FileNotFoundError(f"failed to download {fpath}")
-            
+        return download_fn(fpath, target_path)
+
     return fpath
 
 def main(

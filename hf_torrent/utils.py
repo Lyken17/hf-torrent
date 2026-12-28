@@ -1,28 +1,22 @@
 import os, os.path as osp
 import subprocess
 
+import requests
+
 REPO_BASE_DIR = "hf-repository"
 TORRENT_BASE_DIR = "hf-torrent-store"
 
 
 def download_fn(url, fpath):
-    from huggingface_hub.file_download import http_get, _chmod_and_replace
-    import tempfile
-    from functools import partial
-
     if osp.exists(fpath):
         return fpath
 
-    cache_dir = osp.dirname(".cache")
-    temp_file_manager = partial(  # type: ignore
-        tempfile.NamedTemporaryFile, mode="wb", dir=cache_dir, delete=False
-    )
-
-    # with temp_file_manager() as temp_file:
-    #     http_get(url, temp_file)
-    os.makedirs(osp.dirname(fpath), exist_ok=True)
-    # _chmod_and_replace(temp_file.name, fpath)
-    http_get(url, open(fpath, "wb"))
+    # Only metadata and torrent files are fetched here. aria2 handles model data.
+    response = requests.get(url, timeout=60)
+    response.raise_for_status()
+    os.makedirs(osp.dirname(fpath) or ".", exist_ok=True)
+    with open(fpath, "wb") as fp:
+        fp.write(response.content)
     return fpath
 
 

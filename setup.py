@@ -1,31 +1,13 @@
-#!/usr/bin/env python
-import os, sys
-import shutil
-import datetime
+from pathlib import Path
 
-from setuptools import setup, find_packages
-from setuptools.command.install import install
+from setuptools import find_packages, setup
 
-readme = open("README.md").read()
-
-VERSION = "0.0.1"
-
-requirements = [
-    "bencodepy",
-    "aria2p[tui]",
-    "fire",
-]
-
-# import subprocess
-# commit_hash = subprocess.check_output("git rev-parse HEAD", shell=True).decode('UTF-8').rstrip()
-# VERSION += "_" + str(int(commit_hash, 16))[:8]
-VERSION += "_" + datetime.datetime.now().strftime("%Y%m%d%H%M")[2:]
-# print(VERSION)
+readme = Path(__file__).with_name("README.md").read_text(encoding="utf-8")
 
 setup(
     # Metadata
     name="hf-torrent",
-    version=VERSION,
+    version="0.0.2",
     author="Ligeng Zhu",
     author_email="lykensyu+github@gmail.com",
     url="https://github.com/Lyken17/hf-torrent/",
@@ -35,12 +17,13 @@ setup(
     license="MIT",
     # Package info
     packages=find_packages(exclude=("*test*",)),
-    #
-    zip_safe=True,
-    install_requires=requirements,
+    install_requires=["aria2p[tui]", "requests"],
+    extras_require={
+        "creator": ["bencodepy", "huggingface_hub>=0.25", "pytz", "PyYAML"],
+    },
     # Classifiers
     classifiers=[
         "Programming Language :: Python :: 3",
     ],
-    scripts=["hf_torrent/run/hf-torrent"],
+    entry_points={"console_scripts": ["hf-torrent=hf_torrent.main:run"]},
 )
