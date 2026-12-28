@@ -12,6 +12,7 @@ import time
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
+import aria2p
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -20,7 +21,8 @@ from hf_torrent.manifest import ref_path, sha256, signed_bytes, torrent_bytes
 
 
 @pytest.mark.skipif(not shutil.which("aria2c"), reason="requires aria2c")
-def test_cli_webseed_and_controls(tmp_path):
+@pytest.mark.parametrize("mismatch", [False, True])
+def test_cli_webseed_and_controls(tmp_path, mismatch):
     repo = "org/model"
     commit = "a" * 40
     root = tmp_path / "store" / repo
@@ -41,6 +43,9 @@ def test_cli_webseed_and_controls(tmp_path):
             serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
         )
     )
+    if mismatch:
+        # Valid torrent and signature, inconsistent final file digest.
+        files[-1]["sha256"] = sha256(b"wrong")
     manifest = {
         "repo": repo,
         "revision": "main",
@@ -70,16 +75,21 @@ def test_cli_webseed_and_controls(tmp_path):
         HF_TORRENT_WEBSEEDS=base,
     )
 
-    def cli(*args):
-        return subprocess.run(
+    def cli(*args, expect_failure=False):
+        result = subprocess.run(
             ["hf-torrent", *args],
             env=env,
             cwd=tmp_path,
-            check=True,
+            check=not expect_failure,
             capture_output=True,
             text=True,
             timeout=25,
-        ).stdout
+        )
+        if expect_failure:
+            assert result.returncode != 0
+            assert "Model digest mismatch" in result.stderr
+            assert "Could not confirm" not in result.stderr
+        return result.stdout
 
     daemon = subprocess.Popen(
         [
@@ -109,6 +119,9 @@ def test_cli_webseed_and_controls(tmp_path):
                 time.sleep(0.1)
         cli(repo, "--get-torrent")
         assert next(tmp_path.glob("*.torrent")).is_file()
+        if mismatch:
+            rpc = aria2p.Client(host="http://127.0.0.1", port=port, secret=secret)
+            unrelated = rpc.add_uri([base + "/other"], {"pause": "true"})
         out = cli(
             repo,
             "--seed",
@@ -118,9 +131,15 @@ def test_cli_webseed_and_controls(tmp_path):
             "10",
             "--retries",
             "0",
+            expect_failure=mismatch,
         )
         gid = re.search(r"aria2 GID: ([0-9a-f]+)", out)[1]
         model = tmp_path / ".cache/hf-torrent/downloads" / repo / commit / "model.bin"
+        if mismatch:
+            assert not model.parent.exists()
+            assert "seeding=false" in cli("--seed-status", gid)
+            assert rpc.tell_status(unrelated, ["status"])["status"] == "paused"
+            return
         assert model.is_symlink() and model.read_bytes() == b"model.bin"
         assert "seeding=true" in cli("--seed-status", gid)
         cli("--seed-limit", gid, "--upload-limit", "1M")

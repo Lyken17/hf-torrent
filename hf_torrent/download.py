@@ -5,9 +5,10 @@ import tempfile
 from fnmatch import fnmatchcase
 from pathlib import Path
 
+from aria2p import ClientException
 from cryptography.hazmat.primitives import serialization
 
-from hf_torrent.jobs import rpc_client, transfer, webseeds
+from hf_torrent.jobs import rpc_client, stop_failed_transfer, transfer, webseeds
 from hf_torrent.manifest import (
     check_repo,
     ref_path,
@@ -179,7 +180,7 @@ def main(
             )
         selected = missing
         folder = Path(tempfile.mkdtemp(prefix="transfer-", dir=storage))
-    transfer(
+    gid = transfer(
         client,
         torrent,
         selected,
@@ -192,9 +193,31 @@ def main(
         idle_timeout=idle_timeout,
         retries=retries,
     )
-    if not missing:
-        return
-    models = safe_path(Path(hf_models).expanduser().resolve(), f"{repo}/{commit}")
-    source = safe_path(storage, f"{folder.name}/{commit}")
-    link_files(models, source, selected, cache)
+    try:
+        source = safe_path(storage, f"{folder.name}/{commit}")
+        if not missing:
+            # aria2 may have repaired data during the seed integrity check.
+            for entry in selected.values():
+                verify_file(safe_path(source, entry["path"]), entry)
+        else:
+            models = safe_path(
+                Path(hf_models).expanduser().resolve(), f"{repo}/{commit}"
+            )
+            link_files(models, source, selected, cache)
+    except (ValueError, OSError) as failure:
+        try:
+            stop_failed_transfer(cache, client, gid)
+        except (
+            ClientException,
+            OSError,
+            RuntimeError,
+            ValueError,
+            KeyError,
+        ) as cleanup:
+            raise RuntimeError(
+                f"{failure}. Could not confirm that GID {gid} stopped: {cleanup}. "
+                f"Check the original RPC endpoint with hf-torrent --seed-status {gid} "
+                f"and run hf-torrent --seed-stop {gid} if still seeding."
+            ) from failure
+        raise
     print(f"Verified model files: {models}")

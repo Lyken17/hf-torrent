@@ -156,3 +156,22 @@ def test_rpc_config(monkeypatch):
         15,
         "local-test",
     )
+
+
+def test_stop_failed_transfer_only_removes_matching_job(client, torrent, tmp_path):
+    client.tell_status.return_value = {"status": "active", "seeder": "true"}
+    gid = jobs.transfer(client, torrent, [1], tmp_path, cache=tmp_path, repo="org/repo")
+    assert gid == "first"
+    info = bencodepy.decode(torrent)[b"info"]
+    status = {
+        "status": "active",
+        "dir": str(tmp_path),
+        "infoHash": hashlib.sha1(bencodepy.encode(info)).hexdigest(),
+    }
+    client.tell_status.return_value = {**status, "dir": "other"}
+    with pytest.raises(ValueError, match="identity changed"):
+        jobs.stop_failed_transfer(tmp_path, client, gid)
+    client.force_remove.assert_not_called()
+    client.tell_status.side_effect = [status, status, {**status, "status": "removed"}]
+    jobs.stop_failed_transfer(tmp_path, client, gid)
+    client.force_remove.assert_called_once_with(gid)
